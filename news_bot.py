@@ -148,7 +148,9 @@ def build_messages(items, heading):
 def send(text, silent):
     found = re.search(r"\d+:[A-Za-z0-9_-]{30,}", os.environ.get("TELEGRAM_TOKEN", ""))
     if not found:
-        sys.exit("TELEGRAM_TOKEN secret is empty or does not contain a bot token.")
+        raw = os.environ.get("TELEGRAM_TOKEN", "").strip()
+        sys.exit(f"TOKEN CHECK: received {len(raw)} characters, "
+                 f"colon present: {':' in raw}. A full token is about 46 characters with a colon.")
     token = found.group()  # ignores pasted extras such as 'bot', '<', spaces or a URL
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     body = urllib.parse.urlencode({
