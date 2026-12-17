@@ -1,6 +1,4 @@
-"""Market news alerts to Telegram. Standard library only."""
-import calendar
-import hashlib
+"""Gold / Bitcoin / Ethereum price-move alerts to Telegram. Standard library only."""
 import html
 import json
 import os
@@ -10,185 +8,133 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from email.utils import parsedate_tz, mktime_tz
-
-
-def google(query):
-    q = urllib.parse.quote(query + " when:1d")
-    return f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
-
+from email.utils import mktime_tz, parsedate_tz
 
 # ---------- SETTINGS: edit these ----------
-FEEDS = {
-    "Gold (XAUUSD)": [google("XAUUSD OR \"gold price\"")],
-    "Bitcoin": [google("bitcoin OR BTCUSD"),
-                "https://www.coindesk.com/arc/outboundfeeds/rss/"],
-    "Ethereum": [google("ethereum OR ETHUSD")],
-    "Solana": [google("solana OR SOLUSD")],
-    "Nifty / India": [
-        google("\"Nifty 50\" OR Nifty OR Sensex"),
-        "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
-    ],
-    "Dollar / Forex": [
-        google("\"dollar index\" OR DXY OR \"rupee vs dollar\" OR EURUSD"),
-        "https://www.fxstreet.com/rss/news",
-    ],
-    "US Fed / Data": [google("FOMC OR \"Federal Reserve\" OR \"US CPI\" OR \"nonfarm payrolls\"")],
-    "RBI / SEBI": [
-        "https://www.rbi.org.in/pressreleases_rss.xml",
-        "https://www.sebi.gov.in/sebirss.xml",
-    ],
+# name: (Coinbase product, % move in 1 hour that triggers an alert, news search, words)
+MARKETS = {
+    "Bitcoin": ("BTC-USD", 1.0, "bitcoin price", r"\b(bitcoin|btc)\b"),
+    "Ethereum": ("ETH-USD", 1.5, "ethereum price", r"\b(ethereum|ether|eth)\b"),
+    # PAXG is a gold-backed token: close to XAUUSD, but not exactly the same
+    "Gold": ("PAXG-USD", 0.5, "gold price", r"\b(gold|xau|bullion)\b"),
 }
-# Add your own stocks here, for example ["Reliance", "HDFC Bank"]
-WATCHLIST = []
-
-# Headlines with these words ring your phone. Others arrive silently.
-IMPORTANT = [
-    "crash", "plunge", "surge", "soar", "record high", "all-time high",
-    "circuit", "rate cut", "rate hike", "repo rate", "fed ", "rbi",
-    "sebi", "ban", "inflation", "war", "hack", "fomc", "cpi",
-    "nonfarm", "slump", "tumble", "breakout", "liquidation",
-]
-MAX_PER_CATEGORY = 3   # per run, to avoid spam
-MAX_AGE_HOURS = 24
+QUIET_START, QUIET_END = 23, 7  # IST hours: messages arrive without sound
+REPEAT_AFTER = 3600             # seconds before the same alert can repeat
 STATE_FILE = "seen.json"
+API = "https://api.exchange.coinbase.com/products"
 # ------------------------------------------
 
 
-def parse_date(text):
-    if not text:
-        return None
-    parsed = parsedate_tz(text)
-    if parsed:
-        return mktime_tz(parsed)
-    try:  # ISO 8601, used by Atom feeds
-        return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
-    except ValueError:
-        return None
-
-
-def parse_feed(data):
-    items = []
-    for node in ET.fromstring(data).iter():
-        if node.tag.split("}")[-1] not in ("item", "entry"):
-            continue
-        f = {}
-        for child in node:
-            name = child.tag.split("}")[-1]
-            value = (child.text or "").strip() or child.get("href", "")
-            f.setdefault(name, value)
-        if f.get("title") and f.get("link"):
-            date = parse_date(f.get("pubDate") or f.get("published") or f.get("updated"))
-            items.append({"title": html.unescape(f["title"]), "link": f["link"], "date": date})
-    return items
-
-
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (news-bot)"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (price-bot)"})
     with urllib.request.urlopen(req, timeout=20) as res:
         return res.read()
 
 
-def key(title):
-    # Google News appends " - Publisher"; strip it so copies of a story match
-    base = re.sub(r"\s[-|]\s[^-|]{2,40}$", "", title).lower()
-    return hashlib.sha1(re.sub(r"\W+", "", base).encode()).hexdigest()[:16]
+def price_move(product, now):
+    """Return (latest price, % change over about one hour)."""
+    # Candles are [time, low, high, open, close, volume]
+    candles = sorted(json.loads(fetch(f"{API}/{product}/candles?granularity=300")), reverse=True)
+    if now - candles[0][0] > 1800:
+        raise ValueError("price data is stale")
+    price = candles[0][4]
+    old = next(c[4] for c in candles if c[0] <= candles[0][0] - 3600)
+    return price, (price - old) / old * 100
 
 
-def is_important(title):
-    text = f" {title.lower()} "
-    return any(re.search(r"\b" + re.escape(w.strip()) + r"\b", text)
-               for w in IMPORTANT + [s.lower() for s in WATCHLIST])
+def buyer_share(product):
+    """% of recent traded volume where the buyer was the aggressor."""
+    trades = json.loads(fetch(f"{API}/{product}/trades?limit=1000"))
+    total = sum(float(t["size"]) for t in trades)
+    # Coinbase reports the resting order's side, so "sell" means a market BUY
+    bought = sum(float(t["size"]) for t in trades if t["side"] == "sell")
+    return round(bought / total * 100)
 
 
-def collect(seen, now):
-    feeds = dict(FEEDS)
-    if WATCHLIST:
-        feeds["My Watchlist"] = [google(" OR ".join(f'"{s}"' for s in WATCHLIST))]
-    found, working = [], 0
-    for category, urls in feeds.items():
-        fresh = []
-        for url in urls:
-            try:
-                items = parse_feed(fetch(url))
-                working += 1
-                print(f"OK   {len(items):3} items  {url}")
-            except Exception as err:  # one bad source must not stop the rest
-                print(f"FAIL {url} -> {err}")
-                continue
-            for item in items:
-                k = key(item["title"])
-                if k in seen or (item["date"] and now - item["date"] > MAX_AGE_HOURS * 3600):
-                    continue
-                seen[k] = now
-                fresh.append(dict(item, category=category))
-        fresh.sort(key=lambda i: (is_important(i["title"]), i["date"] or 0), reverse=True)
-        found += fresh[:MAX_PER_CATEGORY]
-    return found, working
+def headlines(query, words, now):
+    q = urllib.parse.quote(query + " when:1d")
+    url = f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
+    found = []
+    for item in ET.fromstring(fetch(url)).iter("item"):
+        title, link = item.findtext("title", ""), item.findtext("link", "")
+        date = parsedate_tz(item.findtext("pubDate", ""))
+        if date and now - mktime_tz(date) < 6 * 3600 and re.search(words, title, re.I):
+            found.append((mktime_tz(date), title, link))
+    return sorted(found, reverse=True)[:3]
 
 
-def build_messages(items, heading):
-    """Group headlines by category, keeping each message under Telegram's limit."""
-    messages, text, category = [], f"<b>{heading}</b>", None
-    for item in items:
-        line = f'\n• <a href="{html.escape(item["link"])}">{html.escape(item["title"][:250])}</a>'
-        if item["category"] != category:
-            category = item["category"]
-            line = f"\n\n<b>{html.escape(category)}</b>" + line
-        if len(text) + len(line) > 3800:
-            messages.append(text)
-            text = f"<b>{heading}</b>\n\n<b>{html.escape(category)}</b>" \
-                   + line[line.index("\n•"):]
-        else:
-            text += line
-    messages.append(text)
-    return messages
+def build_alert(name, price, change, buyers, news, now):
+    up = change > 0
+    lines = [f"{'🟢' if up else '🔴'} <b>{name} moving {'UP' if up else 'DOWN'}</b>",
+             f"Price: ${price:,.2f} ({change:+.2f}% in 1 hour)"]
+    if buyers is not None:
+        side = "Buyers stronger" if buyers >= 55 else "Sellers stronger" if buyers <= 45 else "Balanced"
+        lines.append(f"Recent trades on Coinbase: {buyers}% buying, {100 - buyers}% selling ({side})")
+    if news:
+        lines.append("\n<b>Possible reasons (latest news, not confirmed):</b>")
+        for date, title, link in news:
+            ago = int((now - date) / 60)
+            lines.append(f'• <a href="{html.escape(link)}">{html.escape(title[:200])}</a> ({ago} min ago)')
+    else:
+        lines.append("\nNo clear news reason found.")
+    return "\n".join(lines)
 
 
-def send(text, silent):
+def is_quiet(now):
+    hour = time.gmtime(now + 19800).tm_hour  # 19800 s = IST offset (+5:30)
+    return hour >= QUIET_START or hour < QUIET_END
+
+
+def send(text):
     found = re.search(r"\d+:[A-Za-z0-9_-]{30,}", os.environ.get("TELEGRAM_TOKEN", ""))
     if not found:
-        raw = os.environ.get("TELEGRAM_TOKEN", "").strip()
-        sys.exit(f"TOKEN CHECK: received {len(raw)} characters, "
-                 f"colon present: {':' in raw}. A full token is about 46 characters with a colon.")
-    token = found.group()  # ignores pasted extras such as 'bot', '<', spaces or a URL
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        sys.exit("TELEGRAM_TOKEN secret is missing or incomplete.")
     body = urllib.parse.urlencode({
-        "chat_id": chat, "text": text, "parse_mode": "HTML",
-        "disable_web_page_preview": "true",
-        "disable_notification": "true" if silent else "false",
+        "chat_id": os.environ.get("TELEGRAM_CHAT_ID", "").strip(),
+        "text": text, "parse_mode": "HTML", "disable_web_page_preview": "true",
+        "disable_notification": "true" if is_quiet(time.time()) else "false",
     }).encode()
-    urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", body, timeout=20)
-    time.sleep(1)
+    urllib.request.urlopen(f"https://api.telegram.org/bot{found.group()}/sendMessage", body, timeout=20)
 
 
 def main():
     try:
         with open(STATE_FILE) as f:
-            seen = json.load(f)
+            state = json.load(f)
     except (OSError, ValueError):
-        seen = {}
-    first_run = not seen
-    now = time.time()
-    seen = {k: t for k, t in seen.items() if now - t < 3 * 86400}
+        state = {}
+    now, working, prices = time.time(), 0, []
+    for name, (product, limit, query, words) in MARKETS.items():
+        try:
+            price, change = price_move(product, now)
+        except Exception as err:
+            print(f"FAIL price {name} -> {err}")
+            continue
+        working += 1
+        prices.append(f"{name}: ${price:,.2f} ({change:+.2f}% in 1 hour)")
+        print("OK  ", prices[-1])
+        key = f"alert:{name}:{'up' if change > 0 else 'down'}"
+        if abs(change) < limit or now - state.get(key, 0) < REPEAT_AFTER:
+            continue
+        buyers, news = None, []
+        try:
+            buyers = buyer_share(product)
+        except Exception as err:
+            print(f"FAIL trades {name} -> {err}")
+        try:
+            news = headlines(query, words, now)
+        except Exception as err:
+            print(f"FAIL news {name} -> {err}")
+        send(build_alert(name, price, change, buyers, news, now))
+        state[key] = now
 
-    items, working = collect(seen, now)
     if not working:
-        sys.exit("No news source could be reached.")
-
-    if first_run:
-        send("✅ <b>News bot is running.</b> Latest headlines follow.", silent=False)
-    important = [i for i in items if is_important(i["title"])]
-    normal = [i for i in items if not is_important(i["title"])]
-    for group, heading, silent in ((important, "🚨 Important", False),
-                                   (normal, "📰 Market news", True)):
-        if group:
-            for message in build_messages(group, heading):
-                send(message, silent)
-
+        sys.exit("No price source could be reached.")
+    if "price_alerts_started" not in state:
+        send("✅ <b>Price alerts are running.</b>\n" + "\n".join(prices))
+        state["price_alerts_started"] = now
     with open(STATE_FILE, "w") as f:
-        json.dump(seen, f)
-    print(f"Sent {len(important)} important, {len(normal)} other headlines.")
+        json.dump(state, f)
 
 
 if __name__ == "__main__":
