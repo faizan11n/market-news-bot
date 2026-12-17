@@ -82,6 +82,32 @@ def headlines(query, words, now):
     return sorted(found, reverse=True)[:3]
 
 
+UP = r"\b(surg|soar|rall|jump|ris|gain|climb|rebound|inflow|record high|all.time high|bullish|breakout|approv)\w*"
+DOWN = r"\b(crash|plung|slump|tumbl|drop|fall|sink|slid|outflow|hack|exploit|lawsuit|bearish|liquidat|record low|ban(s|ned)?\b)\w*"
+UNSURE = r"\?|\b(could|may|might|will|if|not|no|fail\w*|despite|predict\w*|forecast\w*)\b"
+
+
+def label(market, title):
+    """Tone of the headline's wording. Only labels clear, one-sided headlines."""
+    up, down = re.search(UP, title, re.I), re.search(DOWN, title, re.I)
+    if market.startswith("Fed") or re.search(UNSURE, title, re.I) or bool(up) == bool(down):
+        return "⚪"
+    return "🟢 BULLISH:" if up else "🔴 BEARISH:"
+
+
+def breakout(name, product, price, state, now):
+    """Alert when the price goes beyond the highest or lowest of the last 30 days."""
+    days = sorted(json.loads(fetch(f"{API}/{product}/candles?granularity=86400")), reverse=True)
+    days = [d for d in days if d[0] < now - now % 86400][:30]  # completed days only
+    high, low = max(d[2] for d in days), min(d[1] for d in days)
+    for kind, broke, level, text in (("high", price > high, high, "🚀 <b>{} BULLISH: broke its 30-day HIGH</b>"),
+                                     ("low", price < low, low, "⚠️ <b>{} BEARISH: broke its 30-day LOW</b>")):
+        key = f"alert:{name}:30d-{kind}"
+        if broke and now - state.get(key, 0) >= 86400:
+            send(text.format(name) + f"\nPrice: ${price:,.2f} (previous {kind}: ${level:,.2f})")
+            state[key] = now
+
+
 def new_news(state, now):
     """Important headlines not sent before, as (market, title, link)."""
     result, sent_words = [], []
@@ -122,7 +148,7 @@ def new_news(state, now):
 def send_news(items):
     text, market = "📰 <b>Important news</b>", None
     for name, title, link in items:
-        line = f'\n• <a href="{html.escape(link)}">{html.escape(title[:200])}</a>'
+        line = f'\n• {label(name, title)} <a href="{html.escape(link)}">{html.escape(title[:200])}</a>'
         head = f"\n\n<b>{name}</b>"
         if len(text) + len(head) + len(line) > 3800:
             send(text)
@@ -184,6 +210,10 @@ def main():
         working += 1
         prices.append(f"{name}: ${price:,.2f} ({change:+.2f}% in 1 hour)")
         print("OK  ", prices[-1])
+        try:
+            breakout(name, product, price, state, now)
+        except Exception as err:
+            print(f"FAIL 30-day check {name} -> {err}")
         key = f"alert:{name}:{'up' if change > 0 else 'down'}"
         if abs(change) < limit or now - state.get(key, 0) < REPEAT_AFTER:
             continue
