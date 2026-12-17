@@ -1,5 +1,4 @@
 """Gold / Bitcoin / Ethereum price-move alerts to Telegram. Standard library only."""
-import hashlib
 import html
 import json
 import os
@@ -23,24 +22,6 @@ QUIET_START, QUIET_END = 23, 7  # IST hours: messages arrive without sound
 REPEAT_AFTER = 3600             # seconds before the same alert can repeat
 STATE_FILE = "seen.json"
 API = "https://api.exchange.coinbase.com/products"
-
-# News: name: (search, words the headline must contain)
-NEWS = {
-    "Bitcoin": ("bitcoin", r"\b(bitcoin|btc)\b"),
-    "Ethereum": ("ethereum", r"\b(ethereum|ether|eth)\b"),
-    "Gold": ("gold price OR XAUUSD", r"\b(gold|xau|xauusd|bullion)\b"),
-    "Fed / US data": ("Federal Reserve OR FOMC OR US inflation OR US jobs report",
-                      r"\b(fed|fomc|federal reserve|cpi|inflation|payrolls|jobs report)\b"),
-}
-# Extra feeds that are filtered with the same words
-EXTRA_FEEDS = {"Bitcoin": ["https://www.coindesk.com/arc/outboundfeeds/rss/"]}
-SEND_ALL_NEWS = False  # True = every headline, not only important ones (very noisy)
-IMPORTANT = (r"\b(crash|plunge|surge|soar|rall(y|ie)|slump|tumble|jump|drop|fall|sink|rise|gain|"
-             r"record|all.time high|breakout|liquidat|whale|etf|inflow|outflow|sec|regulat|ban|"
-             r"approv|lawsuit|hack|exploit|fed|fomc|rate (cut|hike)|interest rate|cpi|inflation|"
-             r"payrolls|tariff|sanction|war|central bank|buys|sells|upgrade|bankrupt)(s|es|d|ed|ing|e|ion|ions)?\b")
-MAX_NEWS_AGE = 6 * 3600
-MAX_NEWS_PER_RUN = 10  # per market
 # ------------------------------------------
 
 
@@ -80,58 +61,6 @@ def headlines(query, words, now):
         if date and now - mktime_tz(date) < 6 * 3600 and re.search(words, title, re.I):
             found.append((mktime_tz(date), title, link))
     return sorted(found, reverse=True)[:3]
-
-
-def new_news(state, now):
-    """Important headlines not sent before, as (market, title, link)."""
-    result, sent_words = [], []
-    for name, (query, words) in NEWS.items():
-        q = urllib.parse.quote(query + " when:1d")
-        urls = [f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"]
-        found = []
-        for url in urls + EXTRA_FEEDS.get(name, []):
-            try:
-                for item in ET.fromstring(fetch(url)).iter("item"):
-                    title, link = item.findtext("title", ""), item.findtext("link", "")
-                    date = parsedate_tz(item.findtext("pubDate", ""))
-                    if date and now - mktime_tz(date) < MAX_NEWS_AGE and re.search(words, title, re.I):
-                        found.append((mktime_tz(date), title, link))
-            except Exception as err:
-                print(f"FAIL news {name} -> {err}")
-        count = 0
-        for date, title, link in sorted(found, reverse=True):
-            if not (SEND_ALL_NEWS or re.search(IMPORTANT, title, re.I)):
-                continue
-            base = re.sub(r"\s[-|]\s[^-|]{2,40}$", "", title).lower()  # drop publisher name
-            tokens = set(re.findall(r"\w+", base))
-            key = "news:" + hashlib.sha1(" ".join(sorted(tokens)).encode()).hexdigest()[:16]
-            if key in state:
-                continue
-            state[key] = now
-            # skip the same story reworded by another publisher
-            if any(len(tokens & t) / max(len(tokens | t), 1) > 0.6 for t in sent_words):
-                continue
-            sent_words.append(tokens)
-            if count < MAX_NEWS_PER_RUN:
-                result.append((name, title, link))
-                count += 1
-        print(f"OK   news {name}: {count} new")
-    return result
-
-
-def send_news(items):
-    text, market = "📰 <b>Important news</b>", None
-    for name, title, link in items:
-        line = f'\n• <a href="{html.escape(link)}">{html.escape(title[:200])}</a>'
-        head = f"\n\n<b>{name}</b>"
-        if len(text) + len(head) + len(line) > 3800:
-            send(text)
-            text, market = "📰 <b>Important news</b>", None
-        if name != market:
-            text, market = text + head, name
-        text += line
-    if items:
-        send(text)
 
 
 def build_alert(name, price, change, buyers, news, now):
@@ -199,11 +128,11 @@ def main():
         send(build_alert(name, price, change, buyers, news, now))
         state[key] = now
 
-    if working and "price_alerts_started" not in state:
+    if not working:
+        sys.exit("No price source could be reached.")
+    if "price_alerts_started" not in state:
         send("✅ <b>Price alerts are running.</b>\n" + "\n".join(prices))
         state["price_alerts_started"] = now
-    state = {k: v for k, v in state.items() if not k.startswith("news:") or now - v < 2 * 86400}
-    send_news(new_news(state, now))
     with open(STATE_FILE, "w") as f:
         json.dump(state, f)
 
