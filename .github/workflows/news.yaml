@@ -1,7 +1,7 @@
 name: Market news alerts
 on:
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may run late)
+    - cron: "*/5 * * * *"   # every 10 minutes (GitHub may run late)
   workflow_dispatch:          # manual "Run workflow" button
 permissions:
   contents: write
